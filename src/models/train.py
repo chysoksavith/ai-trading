@@ -4,7 +4,10 @@ import joblib
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, brier_score_loss, classification_report, log_loss, roc_auc_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 
 from src.backtest.engine import run_sl_tp_backtest
 from src.data.fetch_data import load_ohlcv_csv, resample_ohlcv
@@ -64,13 +67,13 @@ def _predict_ensemble_side(models: dict, X: pd.DataFrame) -> np.ndarray:
 def predict_bundle_signals(
     bundle: dict,
     df: pd.DataFrame,
-    threshold: float = 0.45,
+    threshold: float = 0.52,
     session_cfg: dict | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Run inference for ensemble_pair, binary_pair, or legacy 3-class model bundles.
+    """Run inference for directional_blend, ensemble_pair, binary_pair, or legacy 3-class model bundles.
 
     Returns:
-        signals: array of {-1, 0, 1} after confidence threshold and session filter
+        signals: array of {-1, 0, 1} after confidence threshold, optional H4 trend filter, and session filter
         p_buy:   array of BUY probabilities in [0, 1]
         p_sell:  array of SELL probabilities in [0, 1]
         p_hold:  array of HOLD probabilities in [0, 1]
@@ -78,7 +81,12 @@ def predict_bundle_signals(
     feature_cols = bundle["feature_cols"]
     X = df[feature_cols]
 
-    if bundle.get("model_type") == "ensemble_pair":
+    if bundle.get("model_type") == "directional_blend":
+        p_buy = _predict_ensemble_side(bundle["models_dir"], X)
+        p_sell = 1.0 - p_buy
+        p_hold = np.clip(1.0 - np.maximum(p_buy, p_sell), 0.0, 1.0)
+        signals = np.where(p_buy >= threshold, 1, np.where(p_sell >= threshold, -1, 0))
+    elif bundle.get("model_type") == "ensemble_pair":
         p_buy = _predict_ensemble_side(bundle["models_buy"], X)
         p_sell = _predict_ensemble_side(bundle["models_sell"], X)
         p_hold = np.clip(1.0 - np.maximum(p_buy, p_sell), 0.0, 1.0)
@@ -108,6 +116,14 @@ def predict_bundle_signals(
         max_probs = probs.max(axis=1)
         best_classes = np.array([classes[idx] for idx in probs.argmax(axis=1)])
         signals = np.where(max_probs >= threshold, best_classes, 0)
+
+    if bundle.get("h4_trend_filter", False) and "h4_ema50_diff" in df.columns:
+        h4_diff = df["h4_ema50_diff"].to_numpy()
+        signals = np.where(
+            (signals == 1) & (h4_diff > 0),
+            1,
+            np.where((signals == -1) & (h4_diff < 0), -1, 0),
+        )
 
     if session_cfg and session_cfg.get("enabled", False) and "timestamp" in df.columns:
         from src.features.indicators import is_in_session
@@ -155,7 +171,8 @@ def _prepare_file(csv_path: Path, cfg: dict) -> pd.DataFrame:
     feat_cfg = cfg["features"]
     risk_cfg = cfg["risk"]
     timeframe = cfg.get("market", {}).get("timeframe", "15m")
-    df = load_ohlcv_csv(csv_path)
+    source_tz = cfg.get("paths", {}).get("train_dataset_tz", "UTC")
+    df = load_ohlcv_csv(csv_path, source_tz=source_tz)
     df = resample_ohlcv(df, timeframe)
     df = add_indicators(
         df,
@@ -313,6 +330,77 @@ def _print_ensemble_report(
     print(f"  Overfit Gap (Val - Train LogLoss): {va_loss - tr_loss:+.4f}")
 
 
+def fit_directional_blend(
+    model_cfg: dict,
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    X_val: pd.DataFrame,
+    y_val: pd.Series,
+) -> dict:
+    """Train a regularized linear + shallow GBDT directional blend (UP vs DOWN on decisive Triple-Barrier outcomes)."""
+    logreg_c = float(model_cfg.get("logreg_c", 0.05))
+    max_iter = int(model_cfg.get("max_iter", 400))
+    max_depth = int(model_cfg.get("max_depth", 3))
+    max_leaves = int(model_cfg.get("max_leaf_nodes", 7))
+    lr = float(model_cfg.get("learning_rate", 0.02))
+    min_leaf = int(model_cfg.get("min_samples_leaf", 200))
+    l2 = float(model_cfg.get("l2_regularization", 20.0))
+    patience = int(model_cfg.get("n_iter_no_change", 30))
+    class_weight = model_cfg.get("class_weight", None)
+
+    models: dict = {}
+
+    logreg = make_pipeline(
+        StandardScaler(),
+        LogisticRegression(C=logreg_c, max_iter=500, class_weight=class_weight, random_state=42),
+    )
+    logreg.fit(X_train, y_train)
+    models["logreg"] = logreg
+
+    try:
+        import lightgbm as lgb
+
+        lgbm = lgb.LGBMClassifier(
+            n_estimators=max_iter,
+            max_depth=max_depth,
+            num_leaves=max_leaves,
+            learning_rate=lr,
+            min_child_samples=min_leaf,
+            reg_lambda=l2,
+            subsample=0.7,
+            subsample_freq=1,
+            colsample_bytree=0.7,
+            class_weight=class_weight,
+            random_state=42,
+            n_jobs=-1,
+            verbose=-1,
+        )
+        lgbm.fit(
+            X_train,
+            y_train,
+            eval_set=[(X_val, y_val)],
+            callbacks=[lgb.early_stopping(stopping_rounds=patience, verbose=False)],
+        )
+        models["lightgbm"] = lgbm
+    except ImportError:
+        hgb = HistGradientBoostingClassifier(
+            max_iter=max_iter,
+            max_depth=max_depth,
+            max_leaf_nodes=max_leaves,
+            learning_rate=lr,
+            min_samples_leaf=min_leaf,
+            l2_regularization=l2,
+            early_stopping=True,
+            n_iter_no_change=patience,
+            scoring="loss",
+            random_state=42,
+        )
+        hgb.fit(X_train, y_train, X_val=X_val, y_val=y_val)
+        models["histgbm"] = hgb
+
+    return models
+
+
 def train_baseline(csv_path: str | Path | None = None) -> Path:
     from src.features.indicators import is_in_session
 
@@ -321,6 +409,8 @@ def train_baseline(csv_path: str | Path | None = None) -> Path:
     risk_cfg = cfg["risk"]
     session_cfg = cfg.get("session", {"enabled": True, "start_hour_utc": 7, "end_hour_utc": 20})
     model_cfg = cfg.get("model", {})
+    model_type = model_cfg.get("model_type", "directional_blend")
+    h4_trend_filter = bool(risk_cfg.get("h4_trend_filter", False))
     lookahead = feat_cfg["lookahead_bars"]
 
     dataset_path = resolve_train_dataset(cfg, csv_path=csv_path)
@@ -358,53 +448,93 @@ def train_baseline(csv_path: str | Path | None = None) -> Path:
 
     print(
         f"Rows -> Train (fit): {len(train_fit):,} | Val (early-stop): {len(val_fit):,} "
-        f"| Out-of-sample Test (all bars): {len(test_full):,}"
+        f"| Out-of-sample Test (all bars): {len(test_full):,} | Model type: {model_type}"
     )
-
-    X_train = train_fit[FEATURE_COLS]
-    X_val = val_fit[FEATURE_COLS]
-
-    models_buy = _fit_side_ensemble(model_cfg, X_train, train_fit["target_buy"], X_val, val_fit["target_buy"])
-    models_sell = _fit_side_ensemble(model_cfg, X_train, train_fit["target_sell"], X_val, val_fit["target_sell"])
 
     test_eval = (
         test_full[is_in_session(test_full["timestamp"], start_h, end_h)].reset_index(drop=True)
         if (session_cfg.get("enabled", True) and "timestamp" in labeled_df.columns)
         else test_full
     )
-    _print_ensemble_report(
-        "BUY Ensemble (Long TP before SL)",
-        models_buy,
-        X_train,
-        train_fit["target_buy"],
-        X_val,
-        val_fit["target_buy"],
-        test_eval[FEATURE_COLS],
-        test_eval["target_buy"],
-    )
-    _print_ensemble_report(
-        "SELL Ensemble (Short TP before SL)",
-        models_sell,
-        X_train,
-        train_fit["target_sell"],
-        X_val,
-        val_fit["target_sell"],
-        test_eval[FEATURE_COLS],
-        test_eval["target_sell"],
-    )
 
-    bundle = {
-        "model_type": "ensemble_pair",
-        "models_buy": models_buy,
-        "models_sell": models_sell,
-        "model_name": cfg["paths"].get("model_name", "savittrading"),
-        "feature_cols": FEATURE_COLS,
-        "classes": [-1, 0, 1],
-        "symbol": cfg["market"]["symbol"],
-        "timeframe": cfg["market"]["timeframe"],
-        "train_dataset": str(dataset_path),
-        "session": session_cfg,
-    }
+    if model_type == "directional_blend":
+        tr_dec = train_fit[train_fit["target"] != 0].reset_index(drop=True)
+        va_dec = val_fit[val_fit["target"] != 0].reset_index(drop=True)
+        te_dec = test_eval[test_eval["target"] != 0].reset_index(drop=True)
+        y_tr_dec = (tr_dec["target"] == 1).astype(int)
+        y_va_dec = (va_dec["target"] == 1).astype(int)
+        y_te_dec = (te_dec["target"] == 1).astype(int)
+
+        models_dir = fit_directional_blend(
+            model_cfg,
+            tr_dec[FEATURE_COLS],
+            y_tr_dec,
+            va_dec[FEATURE_COLS],
+            y_va_dec,
+        )
+        _print_ensemble_report(
+            "Directional Blend (BUY vs SELL on decisive Triple-Barrier outcomes)",
+            models_dir,
+            tr_dec[FEATURE_COLS],
+            y_tr_dec,
+            va_dec[FEATURE_COLS],
+            y_va_dec,
+            te_dec[FEATURE_COLS],
+            y_te_dec,
+        )
+        bundle = {
+            "model_type": "directional_blend",
+            "models_dir": models_dir,
+            "model_name": cfg["paths"].get("model_name", "savittrading"),
+            "feature_cols": FEATURE_COLS,
+            "classes": [-1, 0, 1],
+            "symbol": cfg["market"]["symbol"],
+            "timeframe": cfg["market"]["timeframe"],
+            "train_dataset": str(dataset_path),
+            "session": session_cfg,
+            "h4_trend_filter": h4_trend_filter,
+        }
+    else:
+        X_train = train_fit[FEATURE_COLS]
+        X_val = val_fit[FEATURE_COLS]
+
+        models_buy = _fit_side_ensemble(model_cfg, X_train, train_fit["target_buy"], X_val, val_fit["target_buy"])
+        models_sell = _fit_side_ensemble(model_cfg, X_train, train_fit["target_sell"], X_val, val_fit["target_sell"])
+
+        _print_ensemble_report(
+            "BUY Ensemble (Long TP before SL)",
+            models_buy,
+            X_train,
+            train_fit["target_buy"],
+            X_val,
+            val_fit["target_buy"],
+            test_eval[FEATURE_COLS],
+            test_eval["target_buy"],
+        )
+        _print_ensemble_report(
+            "SELL Ensemble (Short TP before SL)",
+            models_sell,
+            X_train,
+            train_fit["target_sell"],
+            X_val,
+            val_fit["target_sell"],
+            test_eval[FEATURE_COLS],
+            test_eval["target_sell"],
+        )
+
+        bundle = {
+            "model_type": "ensemble_pair",
+            "models_buy": models_buy,
+            "models_sell": models_sell,
+            "model_name": cfg["paths"].get("model_name", "savittrading"),
+            "feature_cols": FEATURE_COLS,
+            "classes": [-1, 0, 1],
+            "symbol": cfg["market"]["symbol"],
+            "timeframe": cfg["market"]["timeframe"],
+            "train_dataset": str(dataset_path),
+            "session": session_cfg,
+            "h4_trend_filter": h4_trend_filter,
+        }
 
     # Probability threshold sweep on Validation and Out-of-Sample Test
     thresholds = model_cfg.get("threshold_sweep", [0.35, 0.40, 0.45, 0.50, 0.55, 0.60])
@@ -422,10 +552,15 @@ def train_baseline(csv_path: str | Path | None = None) -> Path:
             min_risk_reward=risk_cfg["min_risk_reward"],
             lookahead_bars=lookahead,
             spread=risk_cfg.get("spread", 0.30),
+            slippage=risk_cfg.get("slippage_per_oz", 0.0),
+            commission_per_oz=risk_cfg.get("commission_per_oz", 0.0),
+            use_bar_spread=bool(risk_cfg.get("use_bar_spread", False)),
+            swap_per_oz_per_day=risk_cfg.get("swap_per_oz_per_day", 0.0),
         )
         print(
-            f"  thr={thr:.2f} | trades={res['total_trades']:4d} | win={res['win_rate_pct']:5.2f}% "
-            f"| PF={res['profit_factor']:5.2f} | DD={res['max_drawdown_pct']:5.2f}% | bal=${res['final_balance']:.2f}"
+            f"  thr={thr:.2f} | trades={res['total_trades']:4d} (B:{res['buy_trades']}/S:{res['sell_trades']}) "
+            f"| win={res['win_rate_pct']:5.2f}% | PF={res['profit_factor']:5.2f} | expR={res['expectancy_r']:+.3f} "
+            f"| DD={res['max_drawdown_pct']:5.2f}% | bal=${res['final_balance']:.2f}"
         )
 
     print(f"\n--- Out-of-Sample Test Threshold Sweep ({dataset_path.name}) ---")
@@ -440,11 +575,16 @@ def train_baseline(csv_path: str | Path | None = None) -> Path:
             min_risk_reward=risk_cfg["min_risk_reward"],
             lookahead_bars=lookahead,
             spread=risk_cfg.get("spread", 0.30),
+            slippage=risk_cfg.get("slippage_per_oz", 0.0),
+            commission_per_oz=risk_cfg.get("commission_per_oz", 0.0),
+            use_bar_spread=bool(risk_cfg.get("use_bar_spread", False)),
+            swap_per_oz_per_day=risk_cfg.get("swap_per_oz_per_day", 0.0),
         )
         marker = " <-- config default" if abs(thr - default_threshold) < 1e-9 else ""
         print(
-            f"  thr={thr:.2f} | trades={res['total_trades']:4d} | win={res['win_rate_pct']:5.2f}% "
-            f"| PF={res['profit_factor']:5.2f} | DD={res['max_drawdown_pct']:5.2f}% | bal=${res['final_balance']:.2f}{marker}"
+            f"  thr={thr:.2f} | trades={res['total_trades']:4d} (B:{res['buy_trades']}/S:{res['sell_trades']}) "
+            f"| win={res['win_rate_pct']:5.2f}% | PF={res['profit_factor']:5.2f} | expR={res['expectancy_r']:+.3f} "
+            f"| DD={res['max_drawdown_pct']:5.2f}% | bal=${res['final_balance']:.2f}{marker}"
         )
 
     test_sigs, _, _, _ = predict_bundle_signals(
@@ -458,7 +598,7 @@ def train_baseline(csv_path: str | Path | None = None) -> Path:
     model_name = cfg["paths"].get("model_name", "savittrading")
     model_path = models_dir / f"{model_name}.joblib"
     joblib.dump(bundle, model_path)
-    print(f"Saved trained binary-pair model bundle to: {model_path}")
+    print(f"Saved trained {model_type} model bundle to: {model_path}")
     return model_path
 
 

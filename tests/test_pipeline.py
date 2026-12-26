@@ -35,8 +35,9 @@ def test_config_loads():
     cfg = load_config("configs/config.yaml")
     for section in ("market", "paths", "features", "risk"):
         assert section in cfg
-    assert cfg["market"]["timeframe"] == "15m"
-    assert cfg["paths"]["train_dataset"] == "data/raw/XAUUSD2020.csv"
+    assert cfg["market"]["timeframe"] == "1h"
+    assert cfg["paths"]["train_dataset"] == "data/processed/xauusd_5m_utc.csv"
+    assert cfg["paths"]["train_dataset_tz"] == "UTC"
 
 
 def test_resolve_train_dataset_uses_single_configured_file(tmp_path: Path):
@@ -119,6 +120,34 @@ def test_sl_tp_backtest_runs():
     assert "max_drawdown_pct" in res
 
 
+def test_directional_blend_and_h4_trend_filter():
+    from src.models.train import predict_bundle_signals
+
+    df = add_indicators(_make_synthetic_ohlcv(100)).dropna().reset_index(drop=True)
+    # Force alternating H4 trend states to verify filter behavior
+    df["h4_ema50_diff"] = np.where(np.arange(len(df)) % 2 == 0, 0.01, -0.01)
+
+    class _ConstProbModel:
+        def __init__(self, p: float):
+            self.p = p
+
+        def predict_proba(self, X):
+            return np.column_stack([np.full(len(X), 1.0 - self.p), np.full(len(X), self.p)])
+
+    bundle = {
+        "model_type": "directional_blend",
+        "models_dir": {"m1": _ConstProbModel(0.60), "m2": _ConstProbModel(0.56)},
+        "feature_cols": FEATURE_COLS,
+        "h4_trend_filter": True,
+    }
+    sigs, p_buy, p_sell, _ = predict_bundle_signals(bundle, df, threshold=0.52)
+    assert np.allclose(p_buy, 0.58)
+    assert np.allclose(p_sell, 0.42)
+    # BUY allowed only on even bars (h4_ema50_diff > 0), blocked to HOLD on odd bars
+    assert (sigs[0::2] == 1).all()
+    assert (sigs[1::2] == 0).all()
+
+
 def test_dashboard_and_predict_endpoint():
     html = dashboard()
     assert "savittrading" in html
@@ -133,6 +162,14 @@ def test_dashboard_and_predict_endpoint():
     assert isinstance(payload["markers"], list)
     pred = payload["prediction"]
     assert pred["decision"] in {"BUY", "SELL", "HOLD"}
+    assert "action_label" in pred
+    assert pred["h1_trend"] in {"BULLISH", "BEARISH", "NEUTRAL"}
+    assert pred["h4_trend"] in {"BULLISH", "BEARISH", "NEUTRAL"}
+    assert isinstance(payload["in_session"], bool)
+    assert "m5_entry" in payload and payload["m5_entry"]["status"] in {"READY", "WAIT_M5", "NO_BIAS", "NO_DATA"}
+    assert "m5_chart" in payload
+    assert "risk_guard" in payload and isinstance(payload["risk_guard"]["allowed"], bool)
+    assert "tfBtn5m" in html and "tfBtn1h" in html
     assert {"entry", "stop_loss", "take_profit", "sl_distance", "tp_distance", "potential_profit", "probabilities"}.issubset(pred.keys())
 
 
@@ -167,3 +204,180 @@ def test_telegram_alert_format_and_dedup(monkeypatch):
     assert len(sent_messages) == 1
     assert "BUY SIGNAL — XAU/USD (5m)" in sent_messages[0]
     assert "Entry: $3650.00" in sent_messages[0]
+
+
+def test_timezone_conversion_handles_dst_and_mislabeled_utc(tmp_path: Path):
+    from src.data.fetch_data import load_ohlcv_csv
+
+    csv_file = tmp_path / "mt5_sample.csv"
+    csv_file.write_text(
+        "timestamp,open,high,low,close,volume\n"
+        "2022-06-03 15:30:00+00:00,1850.0,1855.0,1849.0,1852.0,100\n"  # Summer EEST (UTC+3) -> 12:30 UTC
+        "2022-11-04 14:30:00+00:00,1650.0,1655.0,1649.0,1652.0,100\n"  # EU/US DST gap EET (UTC+2) -> 12:30 UTC
+        "2022-01-07 15:30:00+00:00,1790.0,1795.0,1789.0,1792.0,100\n"  # Winter EET (UTC+2) -> 13:30 UTC
+    )
+    df = load_ohlcv_csv(csv_file, source_tz="Europe/Helsinki")
+    got = df["timestamp"].dt.strftime("%Y-%m-%d %H:%M").tolist()
+    assert got == [
+        "2022-01-07 13:30",
+        "2022-06-03 12:30",
+        "2022-11-04 12:30",
+    ]
+
+
+def test_drop_incomplete_candle():
+    from src.data.fetch_data import drop_incomplete_candle
+
+    df = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(
+                ["2026-12-24 12:00:00Z", "2026-12-24 13:00:00Z", "2026-12-24 14:00:00Z"]
+            ),
+            "open": [1, 2, 3],
+            "high": [2, 3, 4],
+            "low": [0, 1, 2],
+            "close": [1.5, 2.5, 3.5],
+            "volume": [10, 10, 10],
+        }
+    )
+    # At 14:30 UTC the 14:00 1h candle is still forming -> dropped
+    trimmed = drop_incomplete_candle(df, "1h", now_utc=pd.Timestamp("2026-12-24 14:30:00Z"))
+    assert len(trimmed) == 2
+    assert trimmed["timestamp"].iloc[-1] == pd.Timestamp("2026-12-24 13:00:00Z")
+
+    # At 15:00 UTC the 14:00 1h candle has closed -> kept
+    full = drop_incomplete_candle(df, "1h", now_utc=pd.Timestamp("2026-12-24 15:00:00Z"))
+    assert len(full) == 3
+
+
+def test_backtest_costs_and_gap_fill():
+    # Entry at 2000, ATR=10, SL_mult=1.5 -> SL=1985. Next bar opens at 1975 (gaps through SL!).
+    df = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(["2026-01-01 10:00Z", "2026-01-01 11:00Z", "2026-01-01 12:00Z"]),
+            "open": [2000.0, 1975.0, 1975.0],
+            "high": [2002.0, 1978.0, 1978.0],
+            "low": [1998.0, 1972.0, 1972.0],
+            "close": [2000.0, 1976.0, 1976.0],
+            "atr": [10.0, 10.0, 10.0],
+            "spread_usd": [0.50, 0.50, 0.50],
+        }
+    )
+    signals = pd.Series([1, 0, 0])
+    res = run_sl_tp_backtest(
+        df,
+        signals,
+        initial_balance=1000.0,
+        risk_per_trade_pct=0.01,  # $10 risk, sl_dist=15 -> pos=0.6667 oz
+        atr_sl_multiplier=1.5,
+        min_risk_reward=2.0,
+        lookahead_bars=4,
+        spread=0.30,
+        slippage=0.10,
+        commission_per_oz=0.05,
+        use_bar_spread=True,
+        gap_fill=True,
+    )
+    # Gap fill loss: (1975 - 2000) * (10/15) = -16.67, minus costs (0.50+0.10+0.05)*(10/15) = -0.43 -> ~982.90
+    assert res["gap_exits"] == 1
+    assert res["total_costs"] > 0.40
+    assert res["final_balance"] < 984.0
+    assert res["expectancy_r"] < -1.5
+
+    # Verify overnight swap unit handling across pandas datetime resolutions (us vs ns)
+    df_swap = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(["2026-01-01 00:00Z", "2026-01-02 00:00Z"]),
+            "open": [2000.0, 2000.0],
+            "high": [2001.0, 2001.0],
+            "low": [1999.0, 1999.0],
+            "close": [2000.0, 2000.0],
+            "atr": [10.0, 10.0],
+        }
+    )
+    res_swap = run_sl_tp_backtest(
+        df_swap,
+        pd.Series([1, 0]),
+        initial_balance=1000.0,
+        risk_per_trade_pct=0.01,  # $10 risk, sl_dist=20 -> pos=0.5 oz
+        atr_sl_multiplier=2.0,
+        min_risk_reward=2.0,
+        lookahead_bars=1,
+        spread=0.0,
+        swap_per_oz_per_day=1.0,  # 1 day * 0.5 oz * $1.00 = $0.50 swap
+    )
+    assert abs(res_swap["total_costs"] - 0.50) < 1e-6
+
+
+def test_m5_entry_confirmation_zero_lookahead():
+    from src.strategy.m5_entry import evaluate_m5_entry
+
+    n = 30
+    ts = pd.date_range("2026-12-24 12:00", periods=n, freq="5min", tz="UTC")
+    base = np.full(n, 2650.0)
+    df = pd.DataFrame(
+        {
+            "timestamp": ts,
+            "open": base,
+            "high": base + 1.0,
+            "low": base - 1.0,
+            "close": base + 0.2,
+        }
+    )
+
+    # No H1 bias -> NO_BIAS
+    r_none = evaluate_m5_entry(df, h1_bias=0)
+    assert r_none["status"] == "NO_BIAS"
+
+    # BOS BUY trigger: last candle closes above prior 5-bar high (2651.0)
+    df_bos = df.copy()
+    df_bos.loc[n - 1, ["open", "high", "low", "close"]] = [2650.5, 2654.0, 2650.2, 2653.5]
+    r_bos = evaluate_m5_entry(df_bos, h1_bias=1)
+    assert r_bos["status"] == "READY"
+    assert r_bos["bos_confirmed"] is True
+    assert r_bos["trigger"] == "BOS"
+
+    # Liquidity sweep BUY trigger: dips below prior 10-bar low (2649.0), reclaims with long lower wick
+    df_swp = df.copy()
+    df_swp.loc[n - 1, ["open", "high", "low", "close"]] = [2650.0, 2650.5, 2647.0, 2650.1]
+    r_swp = evaluate_m5_entry(df_swp, h1_bias=1)
+    assert r_swp["status"] == "READY"
+    assert r_swp["sweep_confirmed"] is True
+    assert r_swp["trigger"] == "SWEEP"
+
+
+def test_risk_guardrails_and_persistent_journal(tmp_path: Path):
+    from src.strategy.risk_guard import (
+        evaluate_risk_guards,
+        load_recent_journal_events,
+        log_signal_event,
+        summarize_journal_risk,
+    )
+
+    ok = evaluate_risk_guards(spot_spread=0.35, atr_ratio=1.2, in_session=True, daily_loss_pct=0.0, consecutive_losses=0)
+    assert ok["allowed"] is True and ok["status"] == "OK"
+
+    blocked = evaluate_risk_guards(
+        spot_spread=1.50,
+        max_spread_usd=0.80,
+        atr_ratio=3.2,
+        max_atr_ratio=2.5,
+        in_session=False,
+        daily_loss_pct=1.2,
+        max_daily_loss_pct=1.0,
+        consecutive_losses=3,
+        max_consecutive_losses=3,
+        is_weekend_closed=True,
+    )
+    assert blocked["allowed"] is False and blocked["status"] == "BLOCKED"
+    assert len(blocked["blockers"]) == 6
+
+    jpath = tmp_path / "signals.jsonl"
+    assert log_signal_event({"event_key": "k1", "side": "BUY", "outcome_pct": -0.5}, log_path=jpath) is True
+    assert log_signal_event({"event_key": "k1", "side": "BUY", "outcome_pct": -0.5}, log_path=jpath) is False
+    assert log_signal_event({"event_key": "k2", "side": "SELL", "outcome_pct": -0.6}, log_path=jpath) is True
+    assert len(load_recent_journal_events(limit=10, log_path=jpath)) == 2
+    stats = summarize_journal_risk(log_path=jpath)
+    assert stats["daily_loss_pct"] == 1.1
+    assert stats["consecutive_losses"] == 2
+    assert stats["closed_trades"] == 2

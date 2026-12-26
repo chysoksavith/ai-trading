@@ -7,9 +7,15 @@ import joblib
 # Allow running directly as: python scripts/predict_latest.py
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 
-from src.data.fetch_data import fetch_gold_yfinance, load_ohlcv_csv, resample_ohlcv
+from src.data.fetch_data import (
+    drop_incomplete_candle,
+    fetch_gold_yfinance,
+    load_ohlcv_csv,
+    resample_ohlcv,
+)
 from src.features.indicators import add_indicators
 from src.models.train import predict_bundle_signals
+from src.strategy.m5_entry import evaluate_m5_entry
 from src.strategy.signal import generate_signal
 from src.utils.alerts import send_trade_alert
 from src.utils.config import load_config
@@ -64,6 +70,8 @@ def main() -> None:
         csv_path = Path(args.csv)
 
     df = resample_ohlcv(load_ohlcv_csv(csv_path), market_cfg["timeframe"])
+    if args.refresh:
+        df = drop_incomplete_candle(df, market_cfg["timeframe"])
     df = add_indicators(
         df,
         ema_fast=feat_cfg["ema_fast"],
@@ -107,6 +115,19 @@ def main() -> None:
         print("Reasons:")
         for r in signal["reasons"]:
             print(f"  - {r}")
+        if args.refresh:
+            try:
+                m5_path = fetch_gold_yfinance(
+                    symbol=market_cfg["symbol"],
+                    timeframe="5m",
+                    period="5d",
+                    output_dir=cfg["paths"]["raw_dir"],
+                )
+                m5_df = drop_incomplete_candle(load_ohlcv_csv(m5_path), "5m")
+                m5_check = evaluate_m5_entry(m5_df, h1_bias=pred_class)
+                print(f"M5 Entry:   {m5_check['status']} ({m5_check['trigger'] or 'wait'}) — {m5_check['reason']}")
+            except Exception:
+                pass
         if args.alert:
             ok, status = send_trade_alert(
                 signal=signal,

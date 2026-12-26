@@ -1,13 +1,37 @@
 import json
 import os
+from pathlib import Path
 from urllib import error, request
 
 from dotenv import load_dotenv
 
 load_dotenv()
 
-# Deduplicate alerts so 30s dashboard refreshes don't spam the same candle
+# Persistent deduplication so restarts never re-send the same candle alert
+_ALERT_STORE_PATH = Path("data/journal/sent_alerts.json")
 _SENT_ALERT_KEYS: set[str] = set()
+
+
+def _load_alert_keys() -> None:
+    if _ALERT_STORE_PATH.exists():
+        try:
+            data = json.loads(_ALERT_STORE_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                _SENT_ALERT_KEYS.update(str(k) for k in data[-500:])
+        except Exception:
+            pass
+
+
+def _save_alert_keys() -> None:
+    try:
+        _ALERT_STORE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        trimmed = sorted(_SENT_ALERT_KEYS)[-500:]
+        _ALERT_STORE_PATH.write_text(json.dumps(trimmed), encoding="utf-8")
+    except Exception:
+        pass
+
+
+_load_alert_keys()
 
 
 def get_telegram_credentials() -> tuple[str | None, str | None]:
@@ -107,4 +131,5 @@ def send_trade_alert(
     ok, status = send_telegram_message(msg)
     if ok and deduplicate:
         _SENT_ALERT_KEYS.add(alert_key)
+        _save_alert_keys()
     return ok, status

@@ -13,6 +13,10 @@ env/
 # Data & trained models (keep folder structure via .gitkeep)
 data/raw/*
 !data/raw/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+data/journal/*
+!data/journal/.gitkeep
 models/saved/*
 !models/saved/.gitkeep
 
