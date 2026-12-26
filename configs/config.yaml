@@ -1,0 +1,30 @@
+market:
+  source: yfinance
+  symbol: GC=F          # Gold Futures on Yahoo Finance (use XAUUSD=X or MT5 CSV in data/raw/)
+  timeframe: 5m
+  period: 60d           # Max history for 5m on yfinance
+  exchange: binance     # Used only if source=ccxt
+  limit: 1000
+
+paths:
+  raw_dir: data/raw
+  train_dataset: data/raw/XAUUSD2020.csv
+  processed_dir: data/processed
+  datasets_dir: data/datasets
+  models_dir: models/saved
+  model_name: savittrading
+
+features:
+  ema_fast: 20
+  ema_slow: 50
+  rsi_period: 14
+  atr_period: 14
+  lookahead_bars: 24    # 24 x 5m = 2 hours max trade window
+
+risk:
+  account_balance: 1000.0
+  risk_per_trade_pct: 0.01 # Risk 1% of account per trade
+  atr_sl_multiplier: 1.5   # SL = 1.5 * ATR
+  min_risk_reward: 2.0     # TP = 2.0 * SL distance (1:2 R:R)
+  spread: 0.30             # Typical Gold spread in USD/oz
+  confidence_threshold: 0.45

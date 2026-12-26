@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Environment & secrets
+.env
+
+# Data & trained models (keep folder structure via .gitkeep)
+data/raw/*
+!data/raw/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+data/datasets/*
+!data/datasets/.gitkeep
+models/saved/*
+!models/saved/.gitkeep
+
+# Notebooks & IDE
+.ipynb_checkpoints/
+.vscode/
+.idea/
+*.log

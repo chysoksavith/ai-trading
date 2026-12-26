@@ -1,0 +1,21 @@
+# Core data & ML
+pandas>=2.2.0
+numpy>=1.26.0
+scikit-learn>=1.5.0
+joblib>=1.4.0
+pyyaml>=6.0.1
+python-dotenv>=1.0.1
+
+# Market data sources
+ccxt>=4.3.0
+yfinance>=0.2.40
+
+# Optional: deep learning / gradient boosting (uncomment when needed)
+# xgboost>=2.1.0
+# lightgbm>=4.3.0
+# torch>=2.3.0
+
+# API & dashboard
+fastapi>=0.115.0
+uvicorn>=0.30.0
+pytest>=8.0.0
