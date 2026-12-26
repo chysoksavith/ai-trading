@@ -6,17 +6,18 @@ import pandas as pd
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse
 
-from src.data.fetch_data import fetch_crypto_ohlcv, fetch_gold_yfinance, load_ohlcv_csv
+from src.data.fetch_data import fetch_crypto_ohlcv, fetch_gold_yfinance, load_ohlcv_csv, resample_ohlcv
 from src.features.indicators import add_indicators
+from src.models.train import predict_bundle_signals
 from src.strategy.risk import build_trade_plan
 from src.strategy.signal import generate_signal
+from src.utils.alerts import send_telegram_message, send_trade_alert
 from src.utils.config import load_config
 
 app = FastAPI(title="XAU/USD AI Candle Predictor", version="1.2.0")
 
 SUPPORTED_MARKETS = {
-    "GC=F": {"label": "XAU/USD (Gold Futures)", "source": "yfinance"},
-    "PAXG-USD": {"label": "PAXG/USD (24/7 Live Gold)", "source": "yfinance"},
+    "GC=F": {"label": "XAU/USD (Gold)", "source": "yfinance"},
 }
 
 
@@ -52,37 +53,38 @@ def _get_latest_candles(
             csv_path = fetch_gold_yfinance(
                 symbol=symbol,
                 timeframe=timeframe,
-                period="5d",
+                period="30d" if timeframe == "15m" else "5d",
                 output_dir=raw_dir,
             )
-            return load_ohlcv_csv(csv_path), "live (yfinance)"
+            return resample_ohlcv(load_ohlcv_csv(csv_path), timeframe), "live (yfinance)"
         except Exception:
             pass
 
     safe_symbol = symbol.replace("=", "_").replace("/", "_")
-    matching = sorted(raw_dir.glob(f"*{safe_symbol}*.csv"))
+    tf_matching = sorted(raw_dir.glob(f"*{safe_symbol}*{timeframe}.csv"))
+    matching = tf_matching or sorted(raw_dir.glob(f"*{safe_symbol}*.csv"))
     if matching:
-        return load_ohlcv_csv(matching[0]), f"cached ({matching[0].name})"
+        return resample_ohlcv(load_ohlcv_csv(matching[0]), timeframe), f"cached ({matching[0].name})"
 
     configured = cfg.get("paths", {}).get("train_dataset")
     if configured and Path(configured).exists():
         p = Path(configured)
-        return load_ohlcv_csv(p), f"cached ({p.name})"
+        return resample_ohlcv(load_ohlcv_csv(p), timeframe), f"cached ({p.name})"
 
     csv_files = sorted(raw_dir.glob("*.csv"))
     if not csv_files:
         raise FileNotFoundError(
             f"No CSV data found in {raw_dir}. Run scripts/download_dataset.py first."
         )
-    return load_ohlcv_csv(csv_files[0]), f"cached ({csv_files[0].name})"
+    return resample_ohlcv(load_ohlcv_csv(csv_files[0]), timeframe), f"cached ({csv_files[0].name})"
 
 
 @app.get("/api/predict")
 def predict_latest(
     symbol: str = Query(default="GC=F"),
     balance: float = Query(default=1000.0, gt=0),
-    risk_pct: float = Query(default=1.0, gt=0, le=10.0),
-    threshold_pct: float = Query(default=45.0, ge=20.0, le=95.0),
+    risk_pct: float = Query(default=0.5, gt=0, le=10.0),
+    threshold_pct: float = Query(default=48.0, ge=20.0, le=95.0),
     refresh: bool = Query(default=True),
 ) -> dict[str, Any]:
     """Fetch latest 5m candles, run ML model across chart history, and return SL/TP plan."""
@@ -114,8 +116,10 @@ def predict_latest(
         raise HTTPException(status_code=500, detail="Not enough candles to compute indicators.")
 
     chart_df = valid_df.tail(180).reset_index(drop=True)
-    all_probs = bundle["model"].predict_proba(chart_df[feature_cols])
-    classes = [int(c) for c in bundle["classes"]]
+    session_cfg = bundle.get("session") or cfg.get("session")
+    all_signals, p_buy_arr, p_sell_arr, p_hold_arr = predict_bundle_signals(
+        bundle, chart_df, threshold=threshold, session_cfg=session_cfg
+    )
     label_map = {1: "BUY", -1: "SELL", 0: "HOLD"}
 
     candles = []
@@ -137,42 +141,47 @@ def predict_latest(
         ema_fast_pts.append({"time": t, "value": round(float(row["ema_fast"]), 2)})
         ema_slow_pts.append({"time": t, "value": round(float(row["ema_slow"]), 2)})
 
-        row_probs = all_probs[idx]
-        b_idx = int(row_probs.argmax())
-        p_cls = classes[b_idx]
-        p_val = float(row_probs[b_idx])
-        if p_cls == 1 and p_val >= threshold:
+        sig_cls = int(all_signals[idx])
+        if sig_cls == 1:
             markers.append(
                 {
                     "time": t,
                     "position": "belowBar",
                     "color": "#10b981",
                     "shape": "arrowUp",
-                    "text": f"BUY {p_val * 100:.0f}%",
+                    "text": f"BUY {float(p_buy_arr[idx]) * 100:.0f}%",
                 }
             )
-        elif p_cls == -1 and p_val >= threshold:
+        elif sig_cls == -1:
             markers.append(
                 {
                     "time": t,
                     "position": "aboveBar",
                     "color": "#ef4444",
                     "shape": "arrowDown",
-                    "text": f"SELL {p_val * 100:.0f}%",
+                    "text": f"SELL {float(p_sell_arr[idx]) * 100:.0f}%",
                 }
             )
 
     latest_row = chart_df.iloc[-1]
-    latest_probs = all_probs[-1]
-    best_idx = int(latest_probs.argmax())
-    pred_class = classes[best_idx]
-    pred_prob = float(latest_probs[best_idx])
+    latest_sig = int(all_signals[-1])
+    latest_buy = float(p_buy_arr[-1])
+    latest_sell = float(p_sell_arr[-1])
+    latest_hold = float(p_hold_arr[-1])
 
     prob_dict = {
-        label_map[c]: round(float(p) * 100, 1)
-        for c, p in zip(classes, latest_probs)
-        if c in label_map
+        "BUY": round(latest_buy * 100, 1),
+        "SELL": round(latest_sell * 100, 1),
+        "HOLD": round(latest_hold * 100, 1),
     }
+
+    if latest_sig == 1:
+        pred_class, pred_prob = 1, latest_buy
+    elif latest_sig == -1:
+        pred_class, pred_prob = -1, latest_sell
+    else:
+        pred_class = 0
+        pred_prob = max(latest_buy, latest_sell)
 
     signal = generate_signal(
         latest_row=latest_row,
@@ -207,6 +216,16 @@ def predict_latest(
     change_pct = ((float(latest_row["close"]) - prev_close) / prev_close) * 100 if prev_close else 0.0
     last_ts = pd.to_datetime(latest_row["timestamp"], utc=True).strftime("%Y-%m-%d %H:%M UTC")
 
+    alert_status = "skipped"
+    if refresh and signal is not None:
+        _, alert_status = send_trade_alert(
+            signal=signal,
+            timeframe=cfg["market"]["timeframe"],
+            candle_time=last_ts,
+            symbol_label="XAU/USD",
+            deduplicate=True,
+        )
+
     return {
         "model_name": bundle.get("model_name", "savittrading"),
         "symbol": symbol,
@@ -215,6 +234,7 @@ def predict_latest(
         "source": data_source,
         "last_candle": last_ts,
         "change_pct": round(change_pct, 3),
+        "telegram_alert": alert_status,
         "candles": candles,
         "ema_fast": ema_fast_pts,
         "ema_slow": ema_slow_pts,
@@ -383,14 +403,12 @@ def dashboard() -> str:
     <div class="controls">
       <div class="ctrl">
         <span>Market</span>
-        <select id="symbol" onchange="loadPrediction()">
-          <option value="GC=F">XAU/USD (Gold Futures)</option>
-          <option value="PAXG-USD">PAXG/USD (24/7 Live Gold)</option>
-        </select>
+        <span class="pill" style="color:var(--text); font-weight:600;">XAU/USD (Gold)</span>
+        <input id="symbol" type="hidden" value="GC=F" />
       </div>
       <div class="ctrl"><span>Bal $</span><input id="balance" type="number" value="1000" min="10" step="100" /></div>
-      <div class="ctrl"><span>Risk %</span><input id="riskPct" type="number" value="1.0" min="0.1" max="10" step="0.1" /></div>
-      <div class="ctrl"><span>Conf %</span><input id="thresholdPct" type="number" value="45" min="25" max="90" step="5" /></div>
+      <div class="ctrl"><span>Risk %</span><input id="riskPct" type="number" value="0.5" min="0.1" max="10" step="0.1" /></div>
+      <div class="ctrl"><span>Conf %</span><input id="thresholdPct" type="number" value="48" min="20" max="90" step="1" /></div>
       <label class="ctrl" style="cursor:pointer;"><input id="autoRefresh" type="checkbox" checked /> Auto 30s</label>
       <button class="btn" onclick="loadPrediction()">Refresh</button>
     </div>
@@ -498,10 +516,10 @@ def dashboard() -> str:
     }
 
     async function loadPrediction() {
-      const symbol = encodeURIComponent(document.getElementById('symbol').value);
+      const symbol = encodeURIComponent(document.getElementById('symbol').value || 'GC=F');
       const balance = document.getElementById('balance').value || 1000;
-      const riskPct = document.getElementById('riskPct').value || 1.0;
-      const thresholdPct = document.getElementById('thresholdPct').value || 45;
+      const riskPct = document.getElementById('riskPct').value || 0.5;
+      const thresholdPct = document.getElementById('thresholdPct').value || 48;
 
       try {
         const res = await fetch(
@@ -513,7 +531,7 @@ def dashboard() -> str:
 
         document.getElementById('statusText').textContent = `${data.source} • ${data.last_candle}`;
         document.getElementById('liveDot').className = data.source.startsWith('live') ? 'dot' : 'dot paused';
-        document.getElementById('symLabel').textContent = `${data.symbol} (${data.timeframe})`;
+        document.getElementById('symLabel').textContent = `XAU/USD (${data.timeframe})`;
 
         candleSeries.setData(data.candles);
         candleSeries.setMarkers(data.markers || []);
@@ -591,7 +609,7 @@ def dashboard() -> str:
     function copyFullPlan() {
       if (!lastPayload) return;
       const p = lastPayload.prediction;
-      const text = `${lastPayload.symbol} (${lastPayload.timeframe}) | ${p.decision} (Lean ${p.lean_side}, ${p.confidence}%)\nEntry: ${p.entry.toFixed(2)}\nSL: ${p.stop_loss.toFixed(2)}\nTP: ${p.take_profit.toFixed(2)}\nR:R: ${p.risk_reward} | Size: ${p.position_size} oz`;
+      const text = `XAU/USD (${lastPayload.timeframe}) | ${p.decision} (Lean ${p.lean_side}, ${p.confidence}%)\nEntry: ${p.entry.toFixed(2)}\nSL: ${p.stop_loss.toFixed(2)}\nTP: ${p.take_profit.toFixed(2)}\nR:R: ${p.risk_reward} | Size: ${p.position_size} oz`;
       navigator.clipboard.writeText(text);
       const btn = document.getElementById('copyPlanBtn');
       btn.textContent = 'Copied!';

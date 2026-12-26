@@ -137,3 +137,36 @@ def load_ohlcv_csv(csv_path: str | Path) -> pd.DataFrame:
             .sort_values("timestamp")
         )
     return df.reset_index(drop=True)
+
+
+_TIMEFRAME_RULES = {
+    "1m": "1min",
+    "5m": "5min",
+    "15m": "15min",
+    "30m": "30min",
+    "1h": "1h",
+    "4h": "4h",
+    "1d": "1D",
+}
+
+
+def resample_ohlcv(df: pd.DataFrame, timeframe: str) -> pd.DataFrame:
+    """Resample OHLCV DataFrame upward to target timeframe (e.g. 5m -> 15m) if coarser."""
+    rule = _TIMEFRAME_RULES.get(timeframe.lower())
+    if rule is None or "timestamp" not in df.columns or len(df) < 2:
+        return df
+
+    target_td = pd.Timedelta(rule)
+    diffs = df["timestamp"].diff().dropna()
+    current_td = diffs.mode().iloc[0] if not diffs.empty else target_td
+    if current_td >= target_td:
+        return df
+
+    resampled = (
+        df.set_index("timestamp")
+        .resample(rule, label="left", closed="left")
+        .agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"})
+        .dropna(subset=["open", "high", "low", "close"])
+        .reset_index()
+    )
+    return resampled

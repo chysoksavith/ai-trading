@@ -10,9 +10,10 @@ python-dotenv>=1.0.1
 ccxt>=4.3.0
 yfinance>=0.2.40
 
-# Optional: deep learning / gradient boosting (uncomment when needed)
-# xgboost>=2.1.0
-# lightgbm>=4.3.0
+# Gradient boosting ensemble
+xgboost>=2.1.0
+lightgbm>=4.3.0
+# Optional deep learning
 # torch>=2.3.0
 
 # API & dashboard

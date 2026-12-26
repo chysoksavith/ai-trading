@@ -4,8 +4,8 @@ import pandas as pd
 
 from src.api.app import dashboard, predict_latest
 from src.backtest.engine import run_sl_tp_backtest
-from src.features.indicators import add_indicators, add_triple_barrier_labels
-from src.models.train import resolve_train_dataset
+from src.features.indicators import add_indicators, add_triple_barrier_labels, is_in_session
+from src.models.train import FEATURE_COLS, resolve_train_dataset
 from src.strategy.risk import build_trade_plan
 from src.strategy.signal import generate_signal
 from src.utils.config import load_config
@@ -35,7 +35,7 @@ def test_config_loads():
     cfg = load_config("configs/config.yaml")
     for section in ("market", "paths", "features", "risk"):
         assert section in cfg
-    assert cfg["market"]["timeframe"] == "5m"
+    assert cfg["market"]["timeframe"] == "15m"
     assert cfg["paths"]["train_dataset"] == "data/raw/XAUUSD2020.csv"
 
 
@@ -57,10 +57,25 @@ def test_indicators_and_triple_barrier_zero_volume_safe():
     df = _make_synthetic_ohlcv(160, zero_volume=True)
     feat_df = add_indicators(df)
     assert (feat_df["vol_ratio"] == 1.0).all()
+    for col in FEATURE_COLS:
+        assert col in feat_df.columns
 
     labeled_df = add_triple_barrier_labels(feat_df, lookahead_bars=12)
     assert len(labeled_df) > 50
     assert set(labeled_df["target"].unique()).issubset({-1, 0, 1})
+    assert set(labeled_df["target_buy"].unique()).issubset({0, 1})
+    assert set(labeled_df["target_sell"].unique()).issubset({0, 1})
+
+
+def test_session_filter_london_ny():
+    ts = pd.Series(pd.to_datetime([
+        "2026-01-05 03:00:00Z",  # Asian -> False
+        "2026-01-05 07:00:00Z",  # London open -> True
+        "2026-01-05 14:30:00Z",  # London/NY overlap -> True
+        "2026-01-05 20:00:00Z",  # After NY -> False
+    ]))
+    mask = is_in_session(ts, start_hour_utc=7, end_hour_utc=20).tolist()
+    assert mask == [False, True, True, False]
 
 
 def test_trade_plan_buy_and_sell():
@@ -107,9 +122,10 @@ def test_sl_tp_backtest_runs():
 def test_dashboard_and_predict_endpoint():
     html = dashboard()
     assert "savittrading" in html
-    assert "PAXG-USD" in html
+    assert "XAU/USD" in html
+    assert "PAXG-USD" not in html
 
-    payload = predict_latest(symbol="GC=F", balance=1000.0, risk_pct=1.0, threshold_pct=45.0, refresh=False)
+    payload = predict_latest(symbol="GC=F", balance=1000.0, risk_pct=0.5, threshold_pct=48.0, refresh=False)
     assert payload["model_name"] == "savittrading"
     assert payload["symbol"] == "GC=F"
     assert len(payload["candles"]) > 0
@@ -118,3 +134,36 @@ def test_dashboard_and_predict_endpoint():
     pred = payload["prediction"]
     assert pred["decision"] in {"BUY", "SELL", "HOLD"}
     assert {"entry", "stop_loss", "take_profit", "sl_distance", "tp_distance", "potential_profit", "probabilities"}.issubset(pred.keys())
+
+
+def test_telegram_alert_format_and_dedup(monkeypatch):
+    from src.utils import alerts
+
+    alerts._SENT_ALERT_KEYS.clear()
+    sent_messages: list[str] = []
+
+    def fake_send(text: str, timeout: int = 10):
+        sent_messages.append(text)
+        return True, "sent"
+
+    monkeypatch.setattr(alerts, "send_telegram_message", fake_send)
+
+    signal = {
+        "side": "BUY",
+        "confidence": 42.5,
+        "entry": 3650.0,
+        "stop_loss": 3644.0,
+        "take_profit": 3662.0,
+        "risk_reward": "1:2",
+        "position_size": 0.8333,
+        "risk_amount": 5.0,
+        "reasons": ["Uptrend confirmed"],
+    }
+    ok1, st1 = alerts.send_trade_alert(signal, timeframe="5m", candle_time="2026-12-26 10:00 UTC")
+    ok2, st2 = alerts.send_trade_alert(signal, timeframe="5m", candle_time="2026-12-26 10:00 UTC")
+
+    assert ok1 is True and st1 == "sent"
+    assert ok2 is False and st2 == "duplicate_candle"
+    assert len(sent_messages) == 1
+    assert "BUY SIGNAL — XAU/USD (5m)" in sent_messages[0]
+    assert "Entry: $3650.00" in sent_messages[0]

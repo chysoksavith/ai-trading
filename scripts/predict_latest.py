@@ -7,9 +7,11 @@ import joblib
 # Allow running directly as: python scripts/predict_latest.py
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 
-from src.data.fetch_data import fetch_gold_yfinance, load_ohlcv_csv
+from src.data.fetch_data import fetch_gold_yfinance, load_ohlcv_csv, resample_ohlcv
 from src.features.indicators import add_indicators
+from src.models.train import predict_bundle_signals
 from src.strategy.signal import generate_signal
+from src.utils.alerts import send_trade_alert
 from src.utils.config import load_config
 
 
@@ -22,6 +24,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Predict latest XAU/USD candle setup with SL & TP")
     parser.add_argument("--csv", default=None, help="Optional path to local XAUUSD CSV")
     parser.add_argument("--refresh", action="store_true", help="Download latest candles via yfinance first")
+    parser.add_argument("--alert", action="store_true", help="Send Telegram group alert if BUY/SELL signal triggers")
     args = parser.parse_args()
 
     model_name = cfg["paths"].get("model_name", "savittrading")
@@ -30,9 +33,7 @@ def main() -> None:
         raise FileNotFoundError(f"Trained model not found at {model_path}. Run: .venv/bin/python -m src.models.train")
 
     bundle = joblib.load(model_path)
-    model = bundle["model"]
     feature_cols = bundle["feature_cols"]
-    classes = bundle["classes"]
 
     if args.refresh or args.csv is None:
         raw_dir = Path(cfg["paths"]["raw_dir"])
@@ -62,7 +63,7 @@ def main() -> None:
     else:
         csv_path = Path(args.csv)
 
-    df = load_ohlcv_csv(csv_path)
+    df = resample_ohlcv(load_ohlcv_csv(csv_path), market_cfg["timeframe"])
     df = add_indicators(
         df,
         ema_fast=feat_cfg["ema_fast"],
@@ -72,14 +73,16 @@ def main() -> None:
     ).dropna(subset=feature_cols)
 
     # Use the latest completed candle
-    latest_row = df.iloc[-1]
-    X_latest = df.iloc[[-1]][feature_cols]
-    probs = model.predict_proba(X_latest)[0]
-    best_idx = int(probs.argmax())
-    pred_class = int(classes[best_idx])
-    pred_prob = float(probs[best_idx])
+    threshold = risk_cfg.get("confidence_threshold", 0.50)
+    session_cfg = bundle.get("session") or cfg.get("session")
+    latest_df = df.iloc[[-1]].reset_index(drop=True)
+    latest_row = latest_df.iloc[0]
+    sigs, p_buy, p_sell, _ = predict_bundle_signals(
+        bundle, latest_df, threshold=threshold, session_cfg=session_cfg
+    )
+    pred_class = int(sigs[0])
+    pred_prob = float(p_buy[0]) if pred_class == 1 else (float(p_sell[0]) if pred_class == -1 else max(float(p_buy[0]), float(p_sell[0])))
 
-    threshold = risk_cfg.get("confidence_threshold", 0.45)
     signal = generate_signal(
         latest_row=latest_row,
         predicted_class=pred_class,
@@ -104,6 +107,15 @@ def main() -> None:
         print("Reasons:")
         for r in signal["reasons"]:
             print(f"  - {r}")
+        if args.alert:
+            ok, status = send_trade_alert(
+                signal=signal,
+                timeframe=market_cfg["timeframe"],
+                candle_time=str(ts),
+                symbol_label="XAU/USD",
+                deduplicate=False,
+            )
+            print(f"Telegram Alert: {'SENT' if ok else f'FAILED ({status})'}")
 
 
 if __name__ == "__main__":

@@ -1,16 +1,14 @@
 market:
   source: yfinance
   symbol: GC=F          # Gold Futures on Yahoo Finance (use XAUUSD=X or MT5 CSV in data/raw/)
-  timeframe: 5m
-  period: 60d           # Max history for 5m on yfinance
+  timeframe: 15m
+  period: 60d           # Max history for 15m on yfinance
   exchange: binance     # Used only if source=ccxt
   limit: 1000
 
 paths:
   raw_dir: data/raw
   train_dataset: data/raw/XAUUSD2020.csv
-  processed_dir: data/processed
-  datasets_dir: data/datasets
   models_dir: models/saved
   model_name: savittrading
 
@@ -19,12 +17,27 @@ features:
   ema_slow: 50
   rsi_period: 14
   atr_period: 14
-  lookahead_bars: 24    # 24 x 5m = 2 hours max trade window
+  lookahead_bars: 16    # 16 x 15m = 4 hours max trade window
 
 risk:
   account_balance: 1000.0
-  risk_per_trade_pct: 0.01 # Risk 1% of account per trade
-  atr_sl_multiplier: 1.5   # SL = 1.5 * ATR
-  min_risk_reward: 2.0     # TP = 2.0 * SL distance (1:2 R:R)
-  spread: 0.30             # Typical Gold spread in USD/oz
-  confidence_threshold: 0.45
+  risk_per_trade_pct: 0.005 # Risk 0.5% of account per trade (keeps drawdown controlled)
+  atr_sl_multiplier: 1.5    # SL = 1.5 * ATR
+  min_risk_reward: 1.5      # TP = 1.5 * SL distance (1:1.5 R:R — 50%+ win rate on M15)
+  spread: 0.30              # Typical Gold spread in USD/oz
+  confidence_threshold: 0.48 # High-conviction binary win prob (PF 1.22-1.56 across 2024-2026)
+
+session:
+  enabled: true
+  start_hour_utc: 7         # London open (07:00 UTC)
+  end_hour_utc: 20          # New York close (20:00 UTC)
+
+model:
+  max_iter: 500
+  max_depth: 5
+  max_leaf_nodes: 23        # Strictly below 2^max_depth (32) to prevent overfitting
+  learning_rate: 0.03
+  min_samples_leaf: 100     # Regularized for ~155k M15 rows
+  l2_regularization: 5.0
+  n_iter_no_change: 25
+  threshold_sweep: [0.40, 0.42, 0.45, 0.48, 0.50, 0.52]
