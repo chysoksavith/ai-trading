@@ -25,3 +25,11 @@ models/saved/*
 .vscode/
 .idea/
 *.log
+
+# Next.js frontend
+apps/frontend/node_modules/
+apps/frontend/.next/
+apps/frontend/out/
+frontend/node_modules/
+frontend/.next/
+frontend/out/

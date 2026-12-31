@@ -1,70 +1,71 @@
-# AI Trading System
+# XAU/USD AI Trading System
 
-An AI-powered trading research, training, backtesting, and signal generation project that identifies market setups, explains **why** to enter, and calculates **Entry, Stop Loss (SL), and Take Profit (TP)** levels.
+An AI-powered Gold (`XAU/USD`) trading research, ML candle prediction, backtesting, and live trade-plan system with a **Next.js + shadcn/ui** trading terminal and a **Python FastAPI** ML backend.
 
 ## Project Structure
 
 ```text
 ai-trading/
-├── configs/
-│   └── config.yaml             # Symbols, timeframes, risk rules (SL/TP, R:R), training settings
-├── data/
-│   ├── raw/                    # Raw downloaded OHLCV datasets (CSV / Parquet)
-│   ├── processed/              # Cleaned data with technical indicators & labels
-│   └── datasets/               # Train / validation / test splits
-├── models/
-│   └── saved/                  # Trained model artifacts (.joblib, .pt, etc.)
-├── notebooks/                  # Jupyter notebooks for EDA & experiments
-├── scripts/
-│   └── download_dataset.py     # CLI script to download historical OHLCV data
-├── src/
-│   ├── data/
-│   │   └── fetch_data.py       # Market data fetcher (Crypto via CCXT / Stocks via yfinance)
-│   ├── features/
-│   │   └── indicators.py       # Feature engineering (EMA, RSI, MACD, ATR, target labels)
-│   ├── models/
-│   │   └── train.py            # Baseline ML model training pipeline
-│   ├── strategy/
-│   │   ├── risk.py             # ATR/structure-based SL, TP, R:R, and position sizing
-│   │   └── signal.py           # Trade plan generator (Entry, SL, TP, Reason)
-│   ├── backtest/
-│   │   └── engine.py           # Historical strategy backtester
-│   └── utils/
-│       └── config.py           # Config loader
-├── tests/                      # Unit tests
-├── .env.example                # API keys template
-└── requirements.txt            # Python dependencies
+├── apps/
+│   ├── frontend/                 # Next.js 16 (TypeScript, pnpm, shadcn/ui, Lightweight Charts)
+│   │   ├── src/
+│   │   │   ├── app/              # App Router pages & Light/Dark theme styles
+│   │   │   ├── components/
+│   │   │   │   ├── trading/      # Chart, Header, Trade Plan, Overview & Journal
+│   │   │   │   └── ui/           # shadcn/ui primitives
+│   │   │   ├── lib/              # Typed FastAPI client & utilities
+│   │   │   └── types/            # TypeScript API contracts
+│   │   ├── next.config.ts        # Proxies /api/* to FastAPI backend
+│   │   └── package.json
+│   └── backend/                  # Python ML Engine & FastAPI server
+│       ├── configs/
+│       │   └── config.yaml       # Symbols, timeframes, risk rules, training settings
+│       ├── scripts/              # Dataset builders, walk-forward, CLI & MT5 EA bridge
+│       ├── src/
+│       │   ├── api/app.py        # FastAPI endpoints (/api/predict, /api/quote, /api/mt5/*, /api/journal)
+│       │   ├── backtest/         # Path-dependent SL/TP backtester
+│       │   ├── data/             # Market data fetchers (yfinance, MT5, spot quotes)
+│       │   ├── features/         # Leakage-free indicators & Triple-Barrier labels
+│       │   ├── models/           # ML training & inference pipeline
+│       │   ├── strategy/         # Risk sizing, M5 confirmation, safety guards, signals
+│       │   └── utils/            # Config loader & Telegram alerts
+│       ├── tests/                # Pytest verification suite
+│       └── requirements.txt
+├── data/                         # Datasets & trade journal (gitignored)
+├── models/saved/                 # Trained model artifacts (.joblib)
+├── pyproject.toml                # Pytest configuration
+└── .env.example                  # Environment variables template
 ```
 
 ## Quick Start
 
-1. **Create a virtual environment & install dependencies**
-   ```bash
-   python3 -m venv .venv
-   source .venv/bin/activate
-   pip install -r requirements.txt
-   ```
+### 1. Backend Setup (Python / FastAPI)
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r apps/backend/requirements.txt
+cp .env.example .env
+```
 
-2. **Copy environment variables**
-   ```bash
-   cp .env.example .env
-   ```
+Run the FastAPI backend on port `8000`:
+```bash
+PYTHONPATH=apps/backend .venv/bin/uvicorn src.api.app:app --reload --port 8000
+```
 
-3. **Get your first dataset**
-   - Drop your own OHLCV CSV into `data/raw/`, **or**
-   - Download historical crypto data automatically:
-     ```bash
-     python scripts/download_dataset.py --symbol BTC/USDT --timeframe 1h --limit 1000
-     ```
+### 2. Frontend Setup (Next.js / pnpm)
+```bash
+cd apps/frontend
+pnpm install
+pnpm dev
+```
 
-4. **Train a baseline model**
-   ```bash
-   python -m src.models.train
-   ```
+Open `http://localhost:3000` to view the XAU/USD Trading Terminal.
 
-## Recommended Workflow
-1. **Collect Dataset** -> `data/raw/`
-2. **Engineer Features & Labels** -> `src/features/indicators.py`
-3. **Train & Evaluate Model** -> `src/models/train.py`
-4. **Apply Risk Management (SL/TP)** -> `src/strategy/risk.py`
-5. **Backtest Before Going Live** -> `src/backtest/engine.py`
+### 3. Tests & Verification
+```bash
+# Backend unit & pipeline tests
+.venv/bin/python -m pytest -q
+
+# Frontend production build & TypeScript check
+cd apps/frontend && pnpm build
+```
